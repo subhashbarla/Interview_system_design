@@ -1060,8 +1060,222 @@ public Order purchase(String sku, int qty, UUID userId) {
     if (inventory.reserve(sku, qty) == 0) throw new OutOfStockException(sku);   // loser gets this
     return orders.save(Order.create(userId, sku, qty));
 }
+
 ```
 Alternatives: `@Version` + retry; `SELECT FOR UPDATE`; DB `CHECK (stock >= 0)` as a safety net; Redis `DECR`/Lua script for flash sales with async reconciliation; reservation pattern with TTL (hold stock for 10 min during payment), plus idempotency key so retries don't buy twice.
+
+
+1. Optimistic Locking (@Version + Retry)
+
+Hibernate adds AND version = :expectedVersion to the UPDATE. Both users read the row at version = 4. The winner updates stock = 0, version = 5. The loser updates 0 rows, triggering OptimisticLockingFailureException, which you catch and retry on a fresh transaction.
+java
+```java
+@Entity
+public class Inventory {
+@Id
+private Long id;
+
+    @Column(unique = true, nullable = false)
+    private String sku;
+
+    private int stock;
+
+    @Version
+    private Long version;
+}
+
+@Service
+public class CheckoutService {
+private final InventoryRepo inventory;
+private final OrderRepo orders;
+
+    // Retries OUTSIDE @Transactional so each attempt starts a new transaction and reads fresh version
+    @Retryable(
+        retryFor = ObjectOptimisticLockingFailureException.class,
+        maxAttempts = 3,
+        backoff = @Backoff(delay = 20, multiplier = 2)
+    )
+    @Transactional
+    public Order purchase(String sku, int qty, UUID userId) {
+        Inventory item = inventory.findBySku(sku)
+            .orElseThrow(() -> new IllegalArgumentException("Unknown SKU: " + sku));
+
+        if (item.getStock() < qty) {
+            throw new OutOfStockException(sku);
+        }
+        item.setStock(item.getStock() - qty);
+        return orders.save(Order.create(userId, sku, qty));
+    }
+}
+```
+Use code with caution.
+• Trade-off: Great when contention is low and you also validate other entity fields in Java. Under flash-sale traffic on one hot SKU, almost every request fails and burns CPU retrying.
+
+2. Pessimistic Locking (SELECT ... FOR UPDATE)
+
+The database locks the matching row when read. User B blocks at the SELECT until User A commits or rolls back, then sees stock = 0.
+```java
+public interface InventoryRepo extends JpaRepository<Inventory, Long> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "2000"))
+    @Query("select i from Inventory i where i.sku = :sku")
+    Optional<Inventory> findBySkuForUpdate(@Param("sku") String sku);
+}
+
+@Transactional
+public Order purchase(String sku, int qty, UUID userId) {
+Inventory item = inventory.findBySkuForUpdate(sku)
+.orElseThrow(() -> new IllegalArgumentException("Unknown SKU: " + sku));
+
+    if (item.getStock() < qty) {
+        throw new OutOfStockException(sku);
+    }
+    item.setStock(item.getStock() - qty);
+    return orders.save(Order.create(userId, sku, qty));
+}
+```
+• Trade-off: No retry logic needed and safe when business rules span multiple fields before updating. However, holding row locks holds database connections open—always set a lock timeout and lock rows in deterministic SKU order (ORDER BY sku) for multi-item carts to prevent deadlocks.
+
+3. Database CHECK (stock >= 0) Safety Net
+
+A schema-level constraint guarantees inventory can never go negative even if a future code change, batch job, or manual SQL script forgets the stock >= :qty guard.
+sql
+```java
+ALTER TABLE inventory
+ADD CONSTRAINT chk_inventory_stock_non_negative CHECK (stock >= 0);
+Use code with caution.
+java
+@Transactional
+public Order purchase(String sku, int qty, UUID userId) {
+try {
+if (inventory.reserve(sku, qty) == 0) {
+throw new OutOfStockException(sku);
+}
+return orders.save(Order.create(userId, sku, qty));
+} catch (DataIntegrityViolationException ex) {
+// Triggered if an unguarded update hits chk_inventory_stock_non_negative
+throw new OutOfStockException(sku);
+}
+}
+```
+• Trade-off: Almost zero overhead and protects data integrity across all services sharing the database. Treat it as defense-in-depth, not your primary concurrency check.
+
+4. Redis Lua Script for Flash Sales + Async Reconciliation
+
+When thousands of users hit the last unit in the same millisecond, a single Postgres row becomes a bottleneck. Redis runs Lua scripts single-threaded and atomically in memory, checking and decrementing in one round-trip before publishing a Kafka event for database persistence.
+lua
+```java
+-- reserve_stock.lua: KEYS[1] = "stock:SKU-123", ARGV[1] = qty
+local current = tonumber(redis.call('GET', KEYS[1]) or '-1')
+local qty = tonumber(ARGV[1])
+if current < qty then
+return 0
+end
+redis.call('DECRBY', KEYS[1], qty)
+return 1
+Use code with caution.
+java
+public void reserveFlashSale(String sku, int qty, UUID userId, String requestId) {
+Long ok = redis.execute(
+reserveScript,
+List.of("stock:" + sku),
+String.valueOf(qty)
+);
+if (ok == null || ok == 0L) {
+throw new OutOfStockException(sku);
+}
+kafkaTemplate.send("flash-sale-orders", sku, new ReserveEvent(requestId, sku, qty, userId));
+}
+```
+• Reconciliation: The Kafka consumer applies the atomic SQL reserve(sku, qty) as the source of truth. If Redis and Postgres drift (for example, after a Redis failover), compensate by refunding/canceling the order and syncing the Redis key back from Postgres. Also run a periodic job comparing Redis counts against DB stock.
+
+5. Reservation Pattern with TTL (10-Minute Payment Hold)
+
+Real checkouts take seconds or minutes while the user enters card details or completes 3DS/UPI approval. Instead of holding a DB lock during payment, move units into a time-bounded hold row.
+sql
+```java
+CREATE TABLE stock_reservation (
+id          UUID PRIMARY KEY,
+sku         VARCHAR(64) NOT NULL,
+user_id     UUID NOT NULL,
+qty         INT NOT NULL,
+status      VARCHAR(16) NOT NULL, -- HELD | CONFIRMED | EXPIRED
+expires_at  TIMESTAMPTZ NOT NULL
+);
+Use code with caution.
+java
+@Transactional
+public StockReservation holdStock(String sku, int qty, UUID userId) {
+if (inventory.reserve(sku, qty) == 0) {
+throw new OutOfStockException(sku);
+}
+return reservations.save(new StockReservation(
+UUID.randomUUID(), sku, userId, qty, "HELD", Instant.now().plus(Duration.ofMinutes(10))
+));
+}
+
+@Transactional
+public void confirmPayment(UUID reservationId) {
+int updated = reservations.transitionStatus(reservationId, "HELD", "CONFIRMED");
+if (updated == 0) {
+throw new IllegalStateException("Reservation already expired or confirmed");
+}
+}
+
+// Scheduled sweeper releases unpaid holds back to sellable stock
+@Scheduled(fixedDelay = 30_000)
+@Transactional
+public void releaseExpiredHolds() {
+List<StockReservation> expired = reservations.claimExpiredBatch(Instant.now(), 100);
+for (StockReservation r : expired) {
+inventory.release(r.getSku(), r.getQty()); // set stock = stock + :qty
+}
+}
+```
+• Trade-off: Prevents unpaid carts from starving real buyers. Notice confirmPayment and releaseExpiredHolds both guard on status = 'HELD' so a late webhook arriving at 10:01 cannot confirm a hold that was already returned to stock.
+
+6. Idempotency Key (Preventing Double Purchases on Retries)
+
+Even when only one user wins the last item, a client timeout or double-click can send the exact same request twice. Store a unique idempotency_key in the same database transaction as the stock decrement so a retry replays the original order instead of decrementing again (or falsely throwing OutOfStockException).
+java
+```java
+@Entity
+@Table(name = "orders")
+public class Order {
+@Id
+private UUID id;
+
+    @Column(name = "idempotency_key", unique = true, nullable = false)
+    private String idempotencyKey;
+
+    private UUID userId;
+    private String sku;
+    private int qty;
+}
+Use code with caution.
+java
+@Transactional
+public Order purchase(String sku, int qty, UUID userId, String idempotencyKey) {
+Optional<Order> existing = orders.findByIdempotencyKey(idempotencyKey);
+if (existing.isPresent()) {
+return existing.get();
+}
+
+    if (inventory.reserve(sku, qty) == 0) {
+        throw new OutOfStockException(sku);
+    }
+
+    try {
+        return orders.saveAndFlush(Order.create(userId, sku, qty, idempotencyKey));
+    } catch (DataIntegrityViolationException ex) {
+        // Two identical requests raced past the initial lookup:
+        // transaction rolls back the stock decrement, caller fetches winning row
+        return orders.findByIdempotencyKey(idempotencyKey).orElseThrow(() -> ex);
+    }
+}
+```
+• Trade-off: Using a database unique constraint inside the transaction ensures that if two identical requests race simultaneously, the loser's transaction rolls back inventory.reserve(...) automatically—no extra unit is deducted. (Run the fallback findByIdempotencyKey outside the rolled-back transaction so Hibernate does not read from a marked-rollback session.)
 
 ## 5.7 `SELECT * FROM table1, table2` (10 rows, 20 rows). Then delete all 10 rows from table1.
 - A comma join with no `WHERE` is a **Cartesian (CROSS) product**: **10 x 20 = 200 rows**, with columns of both tables.
